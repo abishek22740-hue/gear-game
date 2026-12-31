@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gear Ball Game</title>
+<style>body{margin:0;background:#000;min-height:100vh;display:grid;place-items:center}canvas{width:min(96vw,92vh);touch-action:none}</style>
+</head>
+<body>
+<canvas id="c" width="800" height="800" aria-label="Turn the gears to multiply the balls"></canvas>
+<script>
+const c=document.getElementById('c'),g=c.getContext('2d'),TAU=Math.PI*2;
+const R=5.3, MAX=2500; // ball size, and how many balls break the ring
+let balls,outer,inner,held,last,broken,pieces,time;
+// sounds are made by the browser, so no sound files are needed
+let audio,lastSound=0;
+function beep(freq,length,volume){
+ if(!audio)return;
+ const t=audio.currentTime,o=audio.createOscillator(),a=audio.createGain();
+ o.frequency.setValueAtTime(freq,t);o.frequency.exponentialRampToValueAtTime(freq/2,t+length);
+ a.gain.setValueAtTime(volume,t);a.gain.exponentialRampToValueAtTime(.001,t+length);
+ o.connect(a);a.connect(audio.destination);o.start(t);o.stop(t+length);
+}
+// balls hitting each other: at most about 20 clicks a second
+function click(speed){
+ if(!audio||audio.currentTime-lastSound<.05)return;
+ lastSound=audio.currentTime;
+ beep(500+Math.random()*700,.07,Math.min(.25,speed/1200));
+}
+// crunch: a very short burst of hiss, like glass cracking
+let lastCrunch=0;
+function crunch(){
+ if(!audio||audio.currentTime-lastCrunch<.07)return;
+ lastCrunch=audio.currentTime;
+ const n=audio.sampleRate*.12|0,buf=audio.createBuffer(1,n,audio.sampleRate),data=buf.getChannelData(0);
+ for(let i=0;i<n;i++)data[i]=(Math.random()*2-1)*Math.pow(1-i/n,3)*(Math.random()<.3?1:.25);
+ const src=audio.createBufferSource(),f=audio.createBiquadFilter(),a=audio.createGain();
+ src.buffer=buf;f.type='highpass';f.frequency.value=1200;a.gain.value=.5;
+ src.connect(f);f.connect(a);a.connect(audio.destination);src.start();
+}
+function reset(){
+ bits=[];
+ balls=[{x:0,y:-200,vx:40,vy:0,wait:0,c:1}];
+ outer=time=0;inner=1.17;held=null;broken=false;pieces=[];
+}
+function teeth(n,base,tip,turn){
+ const p=TAU/n;
+ for(let i=0;i<n;i++)[[-.33,base],[-.15,tip],[.15,tip],[.33,base]].forEach(([f,r],k)=>{
+  const a=turn+(i+f)*p;g[i+k?'lineTo':'moveTo'](r*Math.cos(a),r*Math.sin(a));
+ });
+ g.closePath();
+}
+// radius of the toothed edge at one angle; gap is true between two teeth
+function edge(a,n,base,tip,turn){
+ let f=(a-turn)/(TAU/n);f=Math.abs(f-Math.round(f));
+ const k=Math.min(1,Math.max(0,(f-.15)/.18));
+ return {r:tip+(base-tip)*k,gap:f>.3};
+}
+// four wheels roll inside the ring: [teeth, starting position]
+const WHEELS=[[9,0],[10,.55],[12,1.2],[14,1.95]];
+function wheels(){
+ return WHEELS.map(([n,off])=>{
+  const rel=inner+off,r=6.125*n,D=343-r,at=outer+rel;
+  return {n,r,x:D*Math.cos(at),y:D*Math.sin(at),turn:outer-rel*(56-n)/n+Math.PI/n};
+ });
+}
+// shiny balls are drawn once per colour and reused
+const SPRITES=[0,35,55,130,185,220,275,325].map(h=>{
+ const s=document.createElement('canvas');s.width=s.height=32;const q=s.getContext('2d');
+ const col=q.createRadialGradient(11,10,1,16,16,16);
+ col.addColorStop(0,`hsl(${h} 100% 88%)`);col.addColorStop(.45,`hsl(${h} 90% 58%)`);col.addColorStop(.85,`hsl(${h} 85% 32%)`);col.addColorStop(1,`hsl(${h} 80% 18%)`);
+ q.fillStyle=col;q.beginPath();q.arc(16,16,15.5,0,7);q.fill();
+ // sharp highlight and soft reflected light
+ q.fillStyle='rgba(255,255,255,.95)';q.beginPath();q.ellipse(11,9,4.5,3,-.7,0,7);q.fill();
+ q.strokeStyle=`hsla(${h},100%,80%,.6)`;q.lineWidth=2;q.beginPath();q.arc(16,16,12,.4,1.9);q.stroke();
+ return {img:s,color:`hsl(${h} 95% 65%)`};
+});
+const colour=()=>Math.floor(Math.random()*SPRITES.length);
+// broken pieces that fly outwards
+let bits=[];
+function shatter(x,y,color,count,power){
+ for(let i=0;i<count&&bits.length<600;i++){
+  const a=Math.random()*TAU,v=power*(.3+Math.random());
+  bits.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v-power*.4,a,spin:(Math.random()-.5)*15,size:3+Math.random()*7,life:1+Math.random(),color});
+ }
+}
+function step(dt){
+ const all=wheels();
+ const born=[];
+ for(const b of balls){
+  b.vy+=700*dt;b.x+=b.vx*dt;b.y+=b.vy*dt;b.wait-=dt;
+ }
+ // balls push each other
+ // only compare balls in neighbouring squares, so hundreds stay smooth
+ const grid=new Map();
+ for(const a of balls){
+  const cx=Math.floor(a.x/(R*2)),cy=Math.floor(a.y/(R*2));
+  for(let i=cx-1;i<=cx+1;i++)for(let j=cy-1;j<=cy+1;j++)for(const b of grid.get(i*1000+j)||[])push(a,b);
+  const key=cx*1000+cy;if(!grid.has(key))grid.set(key,[]);grid.get(key).push(a);
+ }
+ function push(a,b){
+  const dx=b.x-a.x,dy=b.y-a.y,d=Math.hypot(dx,dy)||.01;
+  if(d>=R*2)return;
+  const nx=dx/d,ny=dy/d,o=(R*2-d)/2,v=Math.min(0,(b.vx-a.vx)*nx+(b.vy-a.vy)*ny)*.6;
+  if(v<-30)click(-v/.6);
+  a.x-=nx*o;a.y-=ny*o;b.x+=nx*o;b.y+=ny*o;
+  a.vx+=v*nx;a.vy+=v*ny;b.vx-=v*nx;b.vy-=v*ny;
+ }
+ for(const b of balls){
+  if(broken)continue;
+  let hit=null,squeezed=false,nx=0,ny=0;
+  for(const w of all){
+   const dx=b.x-w.x,dy=b.y-w.y,q=Math.hypot(dx,dy)||.01;
+   if(q>w.r+12+R)continue;
+   const n=edge(Math.atan2(dy,dx),w.n,w.r-13,w.r+12,w.turn);
+   if(q>=n.r+R)continue;
+   hit=n;const ux=dx/q,uy=dy/q;
+   b.x=w.x+ux*(n.r+R);b.y=w.y+uy*(n.r+R);
+   const v=b.vx*ux+b.vy*uy;
+   if(v<0){b.vx-=1.5*v*ux;b.vy-=1.5*v*uy}
+   if(held==='inner'){b.vx+=ux*40;b.vy+=uy*40}
+   nx=-ux;ny=-uy;
+  }
+  // against the outer ring
+  const d=Math.hypot(b.x,b.y)||.01,o=edge(Math.atan2(b.y,b.x),56,356,330,outer);
+  if(d>o.r-R){
+   squeezed=!!hit;hit=o;nx=b.x/d;ny=b.y/d;
+   b.x=nx*(o.r-R);b.y=ny*(o.r-R);
+   const v=b.vx*nx+b.vy*ny;
+   if(v>0){b.vx-=1.6*v*nx;b.vy-=1.6*v*ny}
+   if(held==='outer'){b.vx-=ny*spin*d*.5;b.vy+=nx*spin*d*.5}
+  }
+  if(!hit)continue;
+  // balls appear only when your turning crushes one: it cracks into two, right there
+  if(held&&Math.abs(spin)>.2&&squeezed&&b.wait<=0&&balls.length+born.length<MAX){
+   shatter(b.x,b.y,SPRITES[b.c].color,9,220);crunch();
+   const x=b.x-nx*R*5,y=b.y-ny*R*5;
+   b.x=x;b.y=y;b.wait=.3;
+   born.push({x:x+R*2,y,vx:(Math.random()-.5)*200,vy:-150,wait:.3,c:colour()});
+  }
+ }
+ balls.push(...born);
+ for(const q of bits){q.vy+=700*dt;q.x+=q.vx*dt;q.y+=q.vy*dt;q.a+=q.spin*dt;q.life-=dt;
+  const d=Math.hypot(q.x,q.y);if(!broken&&d>330){q.x*=330/d;q.y*=330/d;q.vx*=-.35;q.vy*=-.35;q.spin*=.6}}
+ bits=bits.filter(q=>q.life>0);
+ if(!broken&&balls.length>=MAX){
+  broken=true;beep(160,.9,.5);
+  for(let i=0;i<60;i++){const a=i*TAU/60;shatter(360*Math.cos(a),360*Math.sin(a),i%2?'#d7dae0':'#8f939c',5,450)}
+  for(let i=0;i<14;i++){const a=i*TAU/14;pieces.push({a,x:0,y:0,vx:Math.cos(a)*260,vy:Math.sin(a)*260-200,turn:0,s:(Math.random()-.5)*5})}
+ }
+ for(const p of pieces){p.vy+=600*dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.turn+=p.s*dt}
+}
+function solid(path,metal){
+ g.save();g.translate(5,8);g.beginPath();path();g.fillStyle='#3a3d44';g.fill('evenodd');g.restore();
+ g.beginPath();path();g.fillStyle=metal;g.fill('evenodd');
+ g.lineWidth=3;g.strokeStyle='rgba(255,255,255,.75)';g.stroke();
+ g.lineWidth=1;g.strokeStyle='#2b2d33';g.stroke();
+}
+let lastMove=-999;
+const moving=()=>held&&performance.now()-lastMove<150; // true only while the finger is dragging
+let spin=0,turned=0,shown=0,nextCracker=0;
+function frame(ms){
+ const dt=Math.min(.02,(ms-time)/1000||0);time=ms;
+ spin=Math.max(-6,Math.min(6,turned/(dt||1)));turned=0;
+ if(balls.length>1500)step(dt*.6);else{step(dt/2);step(dt/2)} // one pass when crowded, to stay quick
+ g.setTransform(1,0,0,1,400,400);g.clearRect(-400,-400,800,800);
+ const metal=g.createLinearGradient(-390,-390,390,390);
+ [[0,'#f4f5f7'],[.35,'#a9adb6'],[.6,'#dfe1e6'],[1,'#6d717a']].forEach(q=>metal.addColorStop(...q));
+ g.fillStyle=metal;
+ if(!broken){
+  solid(()=>{g.arc(0,0,390,0,TAU);teeth(56,356,330,outer)},metal);
+  // machined groove and bolts
+  g.lineWidth=3;g.strokeStyle='#777b84';g.beginPath();g.arc(0,0,373,0,TAU);g.stroke();
+  for(let i=0;i<12;i++){const a=outer+i*TAU/12,x=373*Math.cos(a),y=373*Math.sin(a);
+   g.fillStyle='#4a4d55';g.beginPath();g.arc(x,y,7,0,TAU);g.fill();g.fillStyle='#e4e6ea';g.beginPath();g.arc(x-2,y-2,3,0,TAU);g.fill()}
+ }
+ for(const p of pieces){
+  g.save();g.translate(p.x+Math.cos(p.a)*372,p.y+Math.sin(p.a)*372);g.rotate(p.a+p.turn);
+  g.fillRect(-18,-75,36,150);g.restore();
+ }
+ for(const w of wheels()){
+  g.save();g.translate(w.x,w.y);g.fillStyle=metal;
+  solid(()=>teeth(w.n,w.r-13,w.r+12,w.turn),metal);
+  for(const [k,col] of [[.58,'#14151a'],[.3,'#b7bbc3'],[.2,'#33353c'],[.08,'#e8e9ec']]){g.fillStyle=col;g.beginPath();g.arc(0,0,w.r*k,0,TAU);g.fill()}
+  g.fillStyle='#222';for(let i=0;i<4;i++){const a=w.turn+i*TAU/4;g.beginPath();g.arc(w.r*.7*Math.cos(a),w.r*.7*Math.sin(a),3,0,TAU);g.fill()}
+  g.restore();
+ }
+ for(const b of balls)g.drawImage(SPRITES[b.c].img,b.x-R,b.y-R,R*2,R*2);
+ for(const q of bits){
+  g.save();g.translate(q.x,q.y);g.rotate(q.a);g.globalAlpha=Math.min(1,q.life);g.fillStyle=q.color;
+  g.beginPath();g.moveTo(q.size,0);g.lineTo(-q.size*.6,q.size*.6);g.lineTo(-q.size*.3,-q.size*.7);g.fill();g.restore();
+ }
+ g.fillStyle='#fff';g.font='28px sans-serif';g.textAlign='center';
+ g.fillText(broken?'Broken! Tap to play again':'Balls: '+balls.length+' / '+MAX,0,-290);
+ // after the break: New Year wish with crackers
+ if(!broken){shown=0;nextCracker=0}
+ else{
+  shown+=dt;
+  if(shown>nextCracker){
+   nextCracker=shown+.45;
+   const x=Math.random()*600-300,y=Math.random()*500-280;
+   shatter(x,y,SPRITES[colour()].color,45,260);
+   beep(900+Math.random()*600,.25,.2);beep(120,.3,.3);
+  }
+  g.save();g.globalAlpha=Math.min(1,shown);g.textBaseline='middle';
+  g.lineJoin='round';g.lineWidth=10;g.strokeStyle='#000';g.fillStyle='#fff';
+  [['WISH YOU',54,-100],['HAPPY NEW YEAR',68,-20],['"BUDDY"',90,80]].forEach(([text,size,y])=>{
+   g.font=`bold ${size}px Arial, sans-serif`;g.strokeText(text,0,y,740);g.fillText(text,0,y,740);
+  });
+  g.restore();
+ }
+ requestAnimationFrame(frame);
+}
+function point(e){
+ const r=c.getBoundingClientRect(),x=(e.clientX-r.left)/r.width*800-400,y=(e.clientY-r.top)/r.height*800-400;
+ return {a:Math.atan2(y,x),d:Math.hypot(x,y)};
+}
+c.onpointerdown=e=>{
+ audio=audio||new (window.AudioContext||window.webkitAudioContext)(); // sound needs a touch first
+ audio.resume();
+ if(broken){reset();return}
+ const q=point(e);held=q.d>362?'outer':'inner';last=q.a;c.setPointerCapture(e.pointerId);
+};
+c.onpointermove=e=>{
+ if(!held)return;
+ const a=point(e).a,t=Math.atan2(Math.sin(a-last),Math.cos(a-last));last=a;turned+=t;if(Math.abs(t)>.004)lastMove=performance.now();
+ if(held==='outer')outer+=t;else inner+=t;
+};
+c.onpointerup=c.onpointercancel=()=>held=null;
+reset();requestAnimationFrame(frame);
+</script>
+</body>
+</html>
